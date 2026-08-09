@@ -462,6 +462,10 @@ export function environmentRoutes(
       return req.actor.companyIds[0] ?? null;
     }
     if (!options.required) return null;
+    if (req.actor.type === "board" && (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin)) {
+      const instanceCompanyIds = await instanceSettings.listCompanyIds();
+      if (instanceCompanyIds.length === 1 && instanceCompanyIds[0]) return instanceCompanyIds[0];
+    }
     throw unprocessable(
       "Environment secret management requires a companyId context during the instance-scoped transition.",
     );
