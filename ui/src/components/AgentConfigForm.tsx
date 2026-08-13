@@ -20,6 +20,7 @@ import { assetsApi } from "../api/assets";
 import { DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX } from "@paperclipai/adapter-codex-local";
 import { DEFAULT_CURSOR_LOCAL_MODEL } from "@paperclipai/adapter-cursor-local";
 import { DEFAULT_GEMINI_LOCAL_MODEL } from "@paperclipai/adapter-gemini-local";
+import { DEFAULT_GROK_LOCAL_MODEL, grokModelSupportsXhigh } from "@paperclipai/adapter-grok-local";
 import { DEFAULT_OPENCODE_LOCAL_MODEL } from "@paperclipai/adapter-opencode-local";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "@paperclipai/adapter-codex-local/ui";
 import {
@@ -195,6 +196,17 @@ const claudeThinkingEffortOptions = [
   { id: "low", label: "Low" },
   { id: "medium", label: "Medium" },
   { id: "high", label: "High" },
+] as const;
+
+// Grok Build CLI accepts low/medium/high/xhigh via --reasoning-effort.
+// Keep xhigh first after Auto so it stays on-screen in short popovers
+// (4.6 advertises Extra High as the top / default tier).
+const grokThinkingEffortOptions = [
+  { id: "", label: "Auto" },
+  { id: "xhigh", label: "X-High" },
+  { id: "high", label: "High" },
+  { id: "medium", label: "Medium" },
+  { id: "low", label: "Low" },
 ] as const;
 
 const MAX_TURN_CONTINUATION_DEFAULT_MAX_ATTEMPTS = 2;
@@ -920,6 +932,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
         ? "mode"
         : adapterType === "opencode_local"
           ? "variant"
+          : adapterType === "grok_local"
+            ? "reasoningEffort"
           : "effort";
   const thinkingEffortOptions =
     adapterType === "codex_local"
@@ -928,8 +942,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
         ? cursorModeOptions
         : adapterType === "opencode_local"
           ? openCodeThinkingEffortOptions
+          : adapterType === "grok_local"
+            ? grokModelSupportsXhigh(currentModelId)
+              ? grokThinkingEffortOptions
+              : grokThinkingEffortOptions.filter((option) => option.id !== "xhigh")
           : claudeThinkingEffortOptions;
-  const currentThinkingEffort = isCreate
+  const rawThinkingEffort = isCreate
     ? val!.thinkingEffort
     : adapterType === "codex_local"
       ? eff(
@@ -941,7 +959,19 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
         ? eff("adapterConfig", "mode", String(config.mode ?? ""))
         : adapterType === "opencode_local"
           ? eff("adapterConfig", "variant", String(config.variant ?? ""))
+          : adapterType === "grok_local"
+            ? eff(
+                "adapterConfig",
+                "reasoningEffort",
+                String(config.reasoningEffort ?? config.effort ?? ""),
+              )
           : eff("adapterConfig", "effort", String(config.effort ?? ""));
+  const currentThinkingEffort =
+    adapterType === "grok_local"
+      && rawThinkingEffort === "xhigh"
+      && !grokModelSupportsXhigh(currentModelId)
+      ? "high"
+      : rawThinkingEffort;
   const showThinkingEffort = adapterType !== "gemini_local" && adapterType !== "cursor_cloud";
   const codexSearchEnabled = adapterType === "codex_local"
     ? (isCreate ? Boolean(val!.search) : eff("adapterConfig", "search", Boolean(config.search)))
@@ -1246,6 +1276,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                         DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX;
                     } else if (t === "gemini_local") {
                       nextValues.model = DEFAULT_GEMINI_LOCAL_MODEL;
+                    } else if (t === "grok_local") {
+                      nextValues.model = DEFAULT_GROK_LOCAL_MODEL;
                     } else if (t === "cursor") {
                       nextValues.model = DEFAULT_CURSOR_LOCAL_MODEL;
                     } else if (t === "opencode_local") {
@@ -1265,10 +1297,13 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                             ? DEFAULT_GEMINI_LOCAL_MODEL
                             : t === "opencode_local"
                               ? DEFAULT_OPENCODE_LOCAL_MODEL
+                            : t === "grok_local"
+                              ? DEFAULT_GROK_LOCAL_MODEL
                             : t === "cursor"
                               ? DEFAULT_CURSOR_LOCAL_MODEL
                               : "",
                         effort: "",
+                        reasoningEffort: "",
                         modelReasoningEffort: "",
                         variant: "",
                         mode: "",
@@ -1373,6 +1408,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                       claude_local: "claude",
                       codex_local: "codex",
                       gemini_local: "gemini",
+                      grok_local: "grok",
                       pi_local: "pi",
                       cursor: "agent",
                       opencode_local: "opencode",
@@ -1387,11 +1423,26 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               <ModelDropdown
                 models={models}
                 value={currentModelId}
-                onChange={(v) =>
-                  isCreate
-                    ? set!({ model: v })
-                    : mark("adapterConfig", "model", v || undefined)
-                }
+                onChange={(v) => {
+                  const nextEffort =
+                    adapterType === "grok_local"
+                      && currentThinkingEffort === "xhigh"
+                      && !grokModelSupportsXhigh(v)
+                      ? "high"
+                      : null;
+                  if (isCreate) {
+                    set!({
+                      model: v,
+                      ...(nextEffort ? { thinkingEffort: nextEffort } : {}),
+                    });
+                    return;
+                  }
+                  mark("adapterConfig", "model", v || undefined);
+                  if (nextEffort) {
+                    mark("adapterConfig", thinkingEffortKey, nextEffort);
+                    mark("adapterConfig", "effort", nextEffort);
+                  }
+                }}
                 open={modelOpen}
                 onOpenChange={setModelOpen}
                 allowDefault={adapterType !== "opencode_local"}
@@ -2490,7 +2541,11 @@ function ThinkingEffortDropdown({
             <ChevronDown className="h-3 w-3 text-muted-foreground" />
           </button>
         </PopoverTrigger>
-        <PopoverContent className="w-(--radix-popover-trigger-width) p-1" align="start">
+        <PopoverContent
+          className="w-(--radix-popover-trigger-width) max-h-(--sz-240px) overflow-y-auto p-1"
+          align="start"
+          collisionPadding={8}
+        >
           {options.map((option) => (
             <button
               key={option.id || "auto"}

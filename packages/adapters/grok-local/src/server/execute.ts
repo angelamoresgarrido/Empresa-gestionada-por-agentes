@@ -40,6 +40,7 @@ import {
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
 } from "@paperclipai/adapter-utils/server-utils";
 import { DEFAULT_GROK_LOCAL_MODEL } from "../index.js";
+import { resolveGrokReasoningEffort } from "../effort.js";
 import { isGrokUnknownSessionError, parseGrokJsonl } from "./parse.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
@@ -204,7 +205,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const command = asString(config.command, "grok");
   const model = asString(config.model, DEFAULT_GROK_LOCAL_MODEL).trim();
   const permissionMode = asString(config.permissionMode, "dontAsk").trim() || "dontAsk";
-  const reasoningEffort = asString(config.reasoningEffort, "").trim();
+  const requestedReasoningEffort = (
+    asString(config.reasoningEffort, "") || asString(config.effort, "")
+  ).trim();
+  const reasoningEffort = resolveGrokReasoningEffort(model, requestedReasoningEffort);
   const maxTurns = asNumber(config.maxTurns, 0);
   const alwaysApprove = asBoolean(config.alwaysApprove, true);
   const disableWebSearch = asBoolean(config.disableWebSearch, true);
@@ -435,7 +439,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const buildArgs = (resumeSessionId: string | null) => {
       const args = ["--cwd", effectiveExecutionCwd, "--output-format", "streaming-json"];
       if (resumeSessionId) args.push("--resume", resumeSessionId);
-      if (model && model !== DEFAULT_GROK_LOCAL_MODEL) args.push("--model", model);
+      if (model) args.push("--model", model);
       if (reasoningEffort) args.push("--reasoning-effort", reasoningEffort);
       if (maxTurns > 0) args.push("--max-turns", String(maxTurns));
       if (permissionMode) args.push("--permission-mode", permissionMode);
