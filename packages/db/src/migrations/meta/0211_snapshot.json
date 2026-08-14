@@ -1,5 +1,5 @@
 {
-  "id": "c56d3441-2ed4-4249-a115-99d55d395899",
+  "id": "554aeda3-7b34-4af6-b040-0431b0f5649f",
   "prevId": "ecc034cd-9b49-418f-b40e-7372ef1e6eeb",
   "version": "7",
   "dialect": "postgresql",
@@ -24272,6 +24272,174 @@
       },
       "isRLSEnabled": false
     },
+    "public.pipeline_case_case_links": {
+      "name": "pipeline_case_case_links",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "case_id": {
+          "name": "case_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "linked_case_id": {
+          "name": "linked_case_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "role": {
+          "name": "role",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_by_run_id": {
+          "name": "created_by_run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "retired_at": {
+          "name": "retired_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "pipeline_case_case_links_case_link_uq": {
+          "name": "pipeline_case_case_links_case_link_uq",
+          "columns": [
+            {
+              "expression": "case_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "linked_case_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "pipeline_case_case_links_linked_case_idx": {
+          "name": "pipeline_case_case_links_linked_case_idx",
+          "columns": [
+            {
+              "expression": "linked_case_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "pipeline_case_case_links_company_case_idx": {
+          "name": "pipeline_case_case_links_company_case_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "case_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "pipeline_case_case_links_company_id_companies_id_fk": {
+          "name": "pipeline_case_case_links_company_id_companies_id_fk",
+          "tableFrom": "pipeline_case_case_links",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "pipeline_case_case_links_case_id_pipeline_cases_id_fk": {
+          "name": "pipeline_case_case_links_case_id_pipeline_cases_id_fk",
+          "tableFrom": "pipeline_case_case_links",
+          "tableTo": "pipeline_cases",
+          "columnsFrom": [
+            "case_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "pipeline_case_case_links_linked_case_id_cases_id_fk": {
+          "name": "pipeline_case_case_links_linked_case_id_cases_id_fk",
+          "tableFrom": "pipeline_case_case_links",
+          "tableTo": "cases",
+          "columnsFrom": [
+            "linked_case_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.pipeline_case_documents": {
       "name": "pipeline_case_documents",
       "schema": "",
@@ -24644,7 +24812,7 @@
       "checkConstraints": {
         "pipeline_case_events_type_check": {
           "name": "pipeline_case_events_type_check",
-          "value": "\"pipeline_case_events\".\"type\" in (\n        'ingested',\n        'updated',\n        'claimed',\n        'lease_released',\n        'lease_expired',\n        'transitioned',\n        'transition_forced',\n        'transition_suggested',\n        'suggestion_resolved',\n        'review_decided',\n        'conversation_opened',\n        'issue_linked',\n        'issue_unlinked',\n        'automation_executed',\n        'automation_failed',\n        'automation_retry_requested',\n        'automation_effects_retired',\n        'automation_retry_dispatched',\n        'blockers_set',\n        'blockers_resolved',\n        'children_terminal',\n        'upstream_drift',\n        'drift_acknowledged'\n      )"
+          "value": "\"pipeline_case_events\".\"type\" in (\n        'ingested',\n        'updated',\n        'claimed',\n        'lease_released',\n        'lease_expired',\n        'transitioned',\n        'transition_forced',\n        'transition_suggested',\n        'suggestion_resolved',\n        'review_decided',\n        'conversation_opened',\n        'issue_linked',\n        'issue_unlinked',\n        'case_linked',\n        'automation_executed',\n        'automation_failed',\n        'automation_retry_requested',\n        'automation_effects_retired',\n        'automation_retry_dispatched',\n        'blockers_set',\n        'blockers_resolved',\n        'children_terminal',\n        'upstream_drift',\n        'drift_acknowledged'\n      )"
         },
         "pipeline_case_events_actor_type_check": {
           "name": "pipeline_case_events_actor_type_check",
@@ -33660,6 +33828,27 @@
             }
           ],
           "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "tool_connections_company_name_uq": {
+          "name": "tool_connections_company_name_uq",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "name",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
           "concurrently": false,
           "method": "btree",
           "with": {}
