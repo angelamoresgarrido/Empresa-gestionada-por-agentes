@@ -10796,7 +10796,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           | "issue_execution_lock_changed"
           | "issue_review_participant_changed"
           | "issue_paused"
-          | "issue_dependencies_blocked";
+          | "issue_dependencies_blocked"
+          | "routine_execution_auto_continuation_disabled";
         issueId: string | null;
         details: Record<string, unknown>;
       };
@@ -10855,6 +10856,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         assigneeAgentId: issues.assigneeAgentId,
         executionRunId: issues.executionRunId,
         executionState: issues.executionState,
+        originKind: issues.originKind,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
@@ -10920,6 +10922,25 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           issueId,
           expectedExecutionRunId: run.id,
           currentExecutionRunId: issue.executionRunId,
+        },
+      };
+    }
+
+    if (
+      retryReason === MAX_TURN_CONTINUATION_RETRY_REASON &&
+      issue.originKind === "routine_execution" &&
+      contextSnapshot.allowMaxTurnContinuation !== true
+    ) {
+      return {
+        allowed: false,
+        reason:
+          "Scheduled max-turn continuation suppressed for routine execution issue without explicit allowMaxTurnContinuation opt-in",
+        errorCode: "routine_execution_auto_continuation_disabled",
+        issueId,
+        details: {
+          issueId,
+          originKind: issue.originKind,
+          optInContextKey: "allowMaxTurnContinuation",
         },
       };
     }
@@ -11364,7 +11385,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             | "issue_cancelled"
             | "issue_terminal_status"
             | "issue_not_in_progress"
-            | "issue_execution_lock_changed";
+            | "issue_execution_lock_changed"
+            | "routine_execution_auto_continuation_disabled";
           issueId: string | null;
           details: Record<string, unknown>;
         };
@@ -11486,6 +11508,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               status: issues.status,
               assigneeAgentId: issues.assigneeAgentId,
               executionRunId: issues.executionRunId,
+              originKind: issues.originKind,
             })
             .from(issues)
             .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
@@ -11546,6 +11569,24 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                 issueId,
                 expectedExecutionRunId: run.id,
                 currentExecutionRunId: lockedIssue.executionRunId,
+              },
+            };
+          }
+
+          if (
+            lockedIssue.originKind === "routine_execution" &&
+            contextSnapshot.allowMaxTurnContinuation !== true
+          ) {
+            return {
+              outcome: "not_scheduled",
+              reason:
+                "Scheduled max-turn continuation suppressed for routine execution issue without explicit allowMaxTurnContinuation opt-in",
+              errorCode: "routine_execution_auto_continuation_disabled",
+              issueId,
+              details: {
+                issueId,
+                originKind: lockedIssue.originKind,
+                optInContextKey: "allowMaxTurnContinuation",
               },
             };
           }
@@ -12711,7 +12752,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           | "issue_not_in_progress"
           | "issue_execution_lock_changed"
           | "issue_review_participant_changed"
-          | "issue_continuation_waiting_on_review";
+          | "issue_continuation_waiting_on_review"
+          | "routine_execution_auto_continuation_disabled";
         details: Record<string, unknown>;
       };
 
@@ -12727,6 +12769,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         assigneeAgentId: issues.assigneeAgentId,
         executionRunId: issues.executionRunId,
         executionState: issues.executionState,
+        originKind: issues.originKind,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
@@ -12835,6 +12878,24 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
           issueId,
           expectedExecutionRunId: run.id,
           currentExecutionRunId: issue.executionRunId,
+        },
+      };
+    }
+
+    if (
+      retryReason === MAX_TURN_CONTINUATION_RETRY_REASON &&
+      issue.originKind === "routine_execution" &&
+      context.allowMaxTurnContinuation !== true
+    ) {
+      return {
+        stale: true,
+        errorCode: "routine_execution_auto_continuation_disabled",
+        reason:
+          "Cancelled because routine execution max-turn continuation lacks explicit allowMaxTurnContinuation opt-in before the queued run could start",
+        details: {
+          issueId,
+          originKind: issue.originKind,
+          optInContextKey: "allowMaxTurnContinuation",
         },
       };
     }
