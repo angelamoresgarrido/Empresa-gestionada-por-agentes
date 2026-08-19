@@ -117,6 +117,21 @@ interface ClaudeRuntimeConfig {
   extraArgs: string[];
 }
 
+function resolveExplicitLocalClaudeConfigDir(
+  config: Record<string, unknown>,
+): string | null {
+  const configEnv = parseObject(config.env);
+  const configuredDir =
+    typeof configEnv.CLAUDE_CONFIG_DIR === "string"
+      ? configEnv.CLAUDE_CONFIG_DIR.trim()
+      : "";
+  if (!configuredDir) return null;
+  return resolveSharedClaudeConfigDir({
+    ...process.env,
+    CLAUDE_CONFIG_DIR: configuredDir,
+  });
+}
+
 export function claudeSessionCwdMatchesExecutionTarget(input: {
   runtimeSessionCwd: string;
   effectiveExecutionCwd: string;
@@ -370,6 +385,10 @@ export async function runClaudeLogin(input: {
     context: input.context ?? {},
     authToken: input.authToken,
   });
+  const localClaudeConfigDir = resolveExplicitLocalClaudeConfigDir(input.config);
+  if (localClaudeConfigDir) {
+    runtime.env.CLAUDE_CONFIG_DIR = localClaudeConfigDir;
+  }
 
   const proc = await runAdapterExecutionTargetProcess(input.runId, null, runtime.command, ["login"], {
     cwd: runtime.cwd,
@@ -470,15 +489,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     extraArgs,
   } = runtimeConfig;
   let loggedEnv = initialLoggedEnv;
-  const localClaudeConfigDir = resolveSharedClaudeConfigDir(
-    hasExplicitClaudeConfigDir
-      ? { ...process.env, CLAUDE_CONFIG_DIR: String(configEnv.CLAUDE_CONFIG_DIR).trim() }
-      : process.env,
-  );
-  if (!executionTargetIsRemote && hasExplicitClaudeConfigDir) {
-    configEnv.CLAUDE_CONFIG_DIR = localClaudeConfigDir;
-    env.CLAUDE_CONFIG_DIR = localClaudeConfigDir;
-    loggedEnv.CLAUDE_CONFIG_DIR = localClaudeConfigDir;
+  const explicitLocalClaudeConfigDir = executionTargetIsRemote
+    ? null
+    : resolveExplicitLocalClaudeConfigDir(config);
+  const localClaudeConfigDir =
+    explicitLocalClaudeConfigDir ?? resolveSharedClaudeConfigDir(process.env);
+  if (explicitLocalClaudeConfigDir) {
+    configEnv.CLAUDE_CONFIG_DIR = explicitLocalClaudeConfigDir;
+    env.CLAUDE_CONFIG_DIR = explicitLocalClaudeConfigDir;
+    loggedEnv.CLAUDE_CONFIG_DIR = explicitLocalClaudeConfigDir;
   }
   let effectiveExecutionCwd = adapterExecutionTargetRemoteCwd(executionTarget, cwd);
   const terminalResultCleanupGraceMs = Math.max(
