@@ -470,6 +470,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     extraArgs,
   } = runtimeConfig;
   let loggedEnv = initialLoggedEnv;
+  const localClaudeConfigDir = hasExplicitClaudeConfigDir
+    ? path.resolve(cwd, String(configEnv.CLAUDE_CONFIG_DIR).trim())
+    : resolveSharedClaudeConfigDir(process.env);
+  if (!executionTargetIsRemote && hasExplicitClaudeConfigDir) {
+    configEnv.CLAUDE_CONFIG_DIR = localClaudeConfigDir;
+    env.CLAUDE_CONFIG_DIR = localClaudeConfigDir;
+    loggedEnv.CLAUDE_CONFIG_DIR = localClaudeConfigDir;
+  }
   let effectiveExecutionCwd = adapterExecutionTargetRemoteCwd(executionTarget, cwd);
   const terminalResultCleanupGraceMs = Math.max(
     0,
@@ -525,11 +533,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     servers: runtimeMcpServers,
   });
   const localMcpConfigDir = path.dirname(localMcpConfigPath);
-  const localClaudeConfigDir = resolveSharedClaudeConfigDir(
-    hasExplicitClaudeConfigDir
-      ? { ...process.env, CLAUDE_CONFIG_DIR: String(configEnv.CLAUDE_CONFIG_DIR) }
-      : process.env,
-  );
   const networkScope = parseLocalProcessNetworkScope(config.networkScope);
   const filesystemScope = parseLocalProcessFilesystemScope(config.filesystemScope);
   const localProcessSandbox: LocalProcessSandboxOptions | null =
@@ -1255,7 +1258,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         `[paperclip] Claude resume session "${sessionId}" ${reason}; retrying with a fresh session.\n`,
       );
       if (sessionErrorKind === "poisoned" && !executionTargetIsRemote) {
-        const claudeConfigDir = resolveSharedClaudeConfigDir(effectiveEnv);
+        const claudeConfigDir = localClaudeConfigDir;
         // Mirrors Claude Code's project-dir encoding: non-alphanumeric chars become "-"; existing hyphens pass through.
         const encodedCwd = effectiveExecutionCwd.replace(/[^a-zA-Z0-9-]/g, "-");
         const poisonedJsonlPath = path.join(claudeConfigDir, "projects", encodedCwd, `${sessionId}.jsonl`);
