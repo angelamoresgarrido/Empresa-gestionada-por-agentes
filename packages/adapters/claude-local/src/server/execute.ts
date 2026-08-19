@@ -525,7 +525,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     servers: runtimeMcpServers,
   });
   const localMcpConfigDir = path.dirname(localMcpConfigPath);
-  const sharedClaudeConfigDir = resolveSharedClaudeConfigDir(process.env);
+  const localClaudeConfigDir = resolveSharedClaudeConfigDir(
+    hasExplicitClaudeConfigDir
+      ? { ...process.env, CLAUDE_CONFIG_DIR: String(configEnv.CLAUDE_CONFIG_DIR) }
+      : process.env,
+  );
   const networkScope = parseLocalProcessNetworkScope(config.networkScope);
   const filesystemScope = parseLocalProcessFilesystemScope(config.filesystemScope);
   const localProcessSandbox: LocalProcessSandboxOptions | null =
@@ -534,13 +538,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           workspaceDir: effectiveExecutionCwd,
           filesystemScope,
           managedPaths: [
-            { path: sharedClaudeConfigDir, access: "rw" },
-            { path: path.join(path.dirname(sharedClaudeConfigDir), ".claude.json"), access: "rw" },
+            { path: localClaudeConfigDir, access: "rw" },
+            { path: path.join(path.dirname(localClaudeConfigDir), ".claude.json"), access: "rw" },
             { path: promptBundle.addDir, access: "ro" },
             { path: localMcpConfigDir, access: "ro" },
           ],
           extraPaths: parseLocalProcessSandboxExtraPaths(config.filesystemExtraPaths),
-          homeDir: filesystemScope ? path.dirname(sharedClaudeConfigDir) : null,
+          homeDir: filesystemScope ? path.dirname(localClaudeConfigDir) : null,
           networkScope,
           networkAllowlist: parseLocalProcessNetworkAllowlist(config.networkAllowlist),
           networkTrustedUrls: [
@@ -551,7 +555,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         }
       : null;
   if (localProcessSandbox) {
-    if (filesystemScope) env.CLAUDE_CONFIG_DIR = sharedClaudeConfigDir;
+    if (filesystemScope) env.CLAUDE_CONFIG_DIR = localClaudeConfigDir;
     const scopes = [filesystemScope ? "workspace filesystem" : null, networkScope ? `${networkScope} network` : null]
       .filter(Boolean)
       .join(" and ");
@@ -726,18 +730,29 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const runtimeRemoteExecution = parseObject(runtimeSessionParams.remoteExecution);
   const runtimePromptBundleKey = asString(runtimeSessionParams.promptBundleKey, "");
   const runtimeMcpServerIdentity = asString(runtimeSessionParams.mcpServerIdentity, "");
+  const runtimeClaudeConfigDir = asString(runtimeSessionParams.claudeConfigDir, "");
+  const currentClaudeProfileIdentity = executionTargetIsRemote && hasExplicitClaudeConfigDir
+    ? String(configEnv.CLAUDE_CONFIG_DIR).trim()
+    : localClaudeConfigDir;
   const hasMatchingPromptBundle =
     runtimePromptBundleKey.length === 0 || runtimePromptBundleKey === promptBundle.bundleKey;
   const hasMatchingMcpServers =
     runtimeMcpServerIdentity.length === 0
       ? runtimeMcpServers.length === 0
       : runtimeMcpServerIdentity === runtimeMcpIdentity;
+  const hasMatchingClaudeConfigDir =
+    (runtimeClaudeConfigDir.length > 0
+      ? executionTargetIsRemote
+        ? runtimeClaudeConfigDir === currentClaudeProfileIdentity
+        : path.resolve(runtimeClaudeConfigDir) === path.resolve(currentClaudeProfileIdentity)
+      : !hasExplicitClaudeConfigDir);
   const isValidUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(runtimeSessionId);
   const canResumeSession =
     runtimeSessionId.length > 0 &&
     isValidUuid &&
     hasMatchingPromptBundle &&
     hasMatchingMcpServers &&
+    hasMatchingClaudeConfigDir &&
     claudeSessionCwdMatchesExecutionTarget({
       runtimeSessionCwd,
       effectiveExecutionCwd,
@@ -770,6 +785,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     await onLog(
       "stdout",
       `[paperclip] Claude session "${runtimeSessionId}" does not match the current remote execution identity and will not be resumed in "${effectiveExecutionCwd}". Starting a fresh remote session.\n`,
+    );
+  } else if (runtimeSessionId && isValidUuid && !hasMatchingClaudeConfigDir) {
+    await onLog(
+      "stdout",
+      `[paperclip] Claude session "${runtimeSessionId}" belongs to a different Claude profile and will not be resumed.\n`,
     );
   } else if (runtimeSessionId && isValidUuid && !canResumeSession) {
     await onLog(
@@ -1089,6 +1109,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         cwd,
         promptBundleKey: promptBundle.bundleKey,
         mcpServerIdentity: runtimeMcpIdentity,
+        ...(!executionTargetIsRemote || hasExplicitClaudeConfigDir
+          ? { claudeConfigDir: currentClaudeProfileIdentity }
+          : {}),
         ...(executionTargetIsRemote
           ? {
               remoteExecution: adapterExecutionTargetSessionIdentity(runtimeExecutionTarget),
