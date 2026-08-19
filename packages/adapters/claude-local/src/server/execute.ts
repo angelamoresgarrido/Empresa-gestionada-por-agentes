@@ -470,9 +470,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     extraArgs,
   } = runtimeConfig;
   let loggedEnv = initialLoggedEnv;
-  const localClaudeConfigDir = hasExplicitClaudeConfigDir
-    ? path.resolve(cwd, String(configEnv.CLAUDE_CONFIG_DIR).trim())
-    : resolveSharedClaudeConfigDir(process.env);
+  const localClaudeConfigDir = resolveSharedClaudeConfigDir(
+    hasExplicitClaudeConfigDir
+      ? { ...process.env, CLAUDE_CONFIG_DIR: String(configEnv.CLAUDE_CONFIG_DIR).trim() }
+      : process.env,
+  );
   if (!executionTargetIsRemote && hasExplicitClaudeConfigDir) {
     configEnv.CLAUDE_CONFIG_DIR = localClaudeConfigDir;
     env.CLAUDE_CONFIG_DIR = localClaudeConfigDir;

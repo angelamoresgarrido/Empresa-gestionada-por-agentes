@@ -49,7 +49,9 @@ Create one named Paperclip environment per account, set its environment value
 agent. An agent-level `env.CLAUDE_CONFIG_DIR` remains available when an
 environment is unnecessary and takes precedence over the environment value.
 Agents that do not select a profile keep the existing shared/default Claude
-login.
+login. Use absolute profile paths. Paperclip normalizes a relative local path
+against its own process working directory before it starts Claude, so agent
+workspace changes cannot switch the selected account.
 
 Paperclip persists the effective profile selection with each Claude CLI
 session. Moving an agent to another profile starts a fresh Claude session; it
