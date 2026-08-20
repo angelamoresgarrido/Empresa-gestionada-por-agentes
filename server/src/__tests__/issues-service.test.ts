@@ -32,6 +32,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import {
+  buildStaleExecutionLockAdoptionSet,
   clampIssueListLimit,
   deriveIssueCommentRunLogAttribution,
   ISSUE_LIST_MAX_LIMIT,
@@ -5804,6 +5805,7 @@ describeEmbeddedPostgres("issueService.clearExecutionRunIfTerminal", () => {
         agentId,
         status: "queued",
         invocationSource: "manual",
+        finishedAt: new Date("2026-06-10T10:06:00.000Z"),
       },
       {
         id: successorRunId,
@@ -5849,6 +5851,131 @@ describeEmbeddedPostgres("issueService.clearExecutionRunIfTerminal", () => {
       checkoutRunId: successorRunId,
       executionRunId: successorRunId,
     });
+  });
+
+  it("buildStaleExecutionLockAdoptionSet stamps the actor only for unowned issues", () => {
+    const now = new Date("2026-06-10T10:07:00.000Z");
+    const checkoutRunId = randomUUID();
+    const agentId = randomUUID();
+
+    expect(buildStaleExecutionLockAdoptionSet({
+      assigneeAgentId: null,
+      status: "in_progress",
+    }, agentId, checkoutRunId, now)).toMatchObject({
+      assigneeAgentId: agentId,
+      checkoutRunId,
+      executionRunId: checkoutRunId,
+      executionAgentNameKey: null,
+      executionLockedAt: now,
+      status: "in_progress",
+      updatedAt: now,
+    });
+
+    const ownedAdoptionSet = buildStaleExecutionLockAdoptionSet({
+      assigneeAgentId: agentId,
+      status: "in_progress",
+    }, randomUUID(), checkoutRunId, now);
+
+    expect(ownedAdoptionSet).toMatchObject({
+      checkoutRunId,
+      executionRunId: checkoutRunId,
+      executionAgentNameKey: null,
+      executionLockedAt: now,
+      status: "in_progress",
+      updatedAt: now,
+    });
+    expect(ownedAdoptionSet).not.toHaveProperty("assigneeAgentId");
+  });
+
+  it("checkout adoption of a stale executionRunId preserves the issue's assigneeAgentId", async () => {
+    const companyId = randomUUID();
+    const assigneeAgentId = randomUUID();
+    const recoveryAgentId = randomUUID();
+    const issueId = randomUUID();
+    const failedExecutionRunId = randomUUID();
+    const recoveryRunId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values([
+      {
+        id: assigneeAgentId,
+        companyId,
+        name: "Codex DevOps",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: recoveryAgentId,
+        companyId,
+        name: "Claude CEO",
+        role: "manager",
+        status: "active",
+        adapterType: "claude_code",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+    await db.insert(heartbeatRuns).values([
+      {
+        id: failedExecutionRunId,
+        companyId,
+        agentId: assigneeAgentId,
+        status: "failed",
+        invocationSource: "manual",
+        finishedAt: new Date("2026-06-10T10:05:00.000Z"),
+      },
+      {
+        id: recoveryRunId,
+        companyId,
+        agentId: assigneeAgentId,
+        status: "running",
+        invocationSource: "automation",
+        startedAt: new Date("2026-06-10T10:07:00.000Z"),
+      },
+    ]);
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Stale execution lock keeps standing assignee",
+      status: "in_progress",
+      priority: "high",
+      assigneeAgentId,
+      checkoutRunId: null,
+      executionRunId: failedExecutionRunId,
+      executionAgentNameKey: "codexdevops",
+      executionLockedAt: new Date("2026-06-10T10:00:00.000Z"),
+    });
+
+    const result = await svc.checkout(issueId, assigneeAgentId, ["todo", "in_progress"], recoveryRunId);
+    expect(result).toBeTruthy();
+
+    const row = await db
+      .select({
+        status: issues.status,
+        assigneeAgentId: issues.assigneeAgentId,
+        checkoutRunId: issues.checkoutRunId,
+        executionRunId: issues.executionRunId,
+      })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0]);
+    expect(row).toMatchObject({
+      status: "in_progress",
+      assigneeAgentId,
+      checkoutRunId: recoveryRunId,
+      executionRunId: recoveryRunId,
+    });
+    expect(row?.assigneeAgentId).not.toBe(recoveryAgentId);
   });
 });
 
@@ -6089,6 +6216,8 @@ describeEmbeddedPostgres("accepted plan decomposition", () => {
     expect(persistedClaims).toHaveLength(1);
     expect(persistedClaims[0]?.requestedChildCount).toBe(2);
     expect(persistedClaims[0]?.childIssueIds).toEqual(first.childIssueIds);
+    expect((persistedClaims[0]?.requestedChildren as Array<Record<string, unknown>> | undefined)?.[1])
+      .not.toHaveProperty("assigneeAgentId");
 
     const childrenRows = await db
       .select({ id: issues.id, title: issues.title })
