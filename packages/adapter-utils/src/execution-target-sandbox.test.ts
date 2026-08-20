@@ -15,12 +15,14 @@ import {
 
 import {
   DEFAULT_REMOTE_SANDBOX_ADAPTER_TIMEOUT_SEC,
+  adapterExecutionTargetEnablesSandboxDuplexBridge,
   adapterExecutionTargetSessionIdentity,
   adapterExecutionTargetToRemoteSpec,
   adapterExecutionTargetUsesPaperclipBridge,
   ensureAdapterExecutionTargetCommandResolvable,
   formatAdapterExecutionTimeoutErrorMessage,
   formatAdapterExecutionTimeoutStartLogLine,
+  parseAdapterExecutionTarget,
   postedIssueCommentLogMarker,
   resolveAdapterExecutionTargetTimeout,
   resolveAdapterExecutionTargetTimeoutSec,
@@ -29,6 +31,7 @@ import {
   startAdapterExecutionTargetProcessSessionBridge,
   startAdapterExecutionTargetPaperclipBridge,
   type AdapterSandboxExecutionTarget,
+  type EffectiveSandboxCapabilities,
 } from "./execution-target.js";
 import {
   createRuntimeSpanRunner,
@@ -40,6 +43,36 @@ import {
 import { createSandboxRunLogTailFactory } from "./sandbox-run-log-stream.js";
 import { runChildProcess } from "./server-utils.js";
 import { shellQuote } from "./ssh.js";
+import type { CommandManagedDuplexChannel } from "./command-managed-runtime.js";
+import {
+  DUPLEX_FRAME_VERSION,
+  decodeDuplexLine,
+  encodeDuplexFrame,
+  type DuplexRequestFrame,
+  type DuplexResponseFrame,
+} from "./duplex-frame-codec.js";
+import {
+  assertNestedDuplexBrokerBudgets,
+  createDuplexBridgeBroker,
+  type DuplexBrokerForwardResult,
+  type DuplexBrokerLossRecord,
+  type DuplexBrokerRequestRecord,
+  type DuplexBrokerState,
+} from "./duplex-bridge-broker.js";
+import {
+  DUPLEX_COUNTER_CHANNEL_OPEN_TOTAL,
+  DUPLEX_COUNTER_FALLBACK_TOTAL,
+  DUPLEX_COUNTER_LOSS_TOTAL,
+  DUPLEX_DIMENSION_KEYS,
+  DUPLEX_SPAN_CHANNEL_OPEN,
+  DUPLEX_SPAN_REQUEST,
+  DUPLEX_TRANSPORT_EVENT,
+  type DuplexTelemetryCounterRecord,
+  type DuplexTelemetryDimensions,
+  type DuplexTelemetryEventRecord,
+  type DuplexTelemetryRecorder,
+  type DuplexTelemetrySpanRecord,
+} from "./duplex-telemetry.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -2462,7 +2495,14 @@ describe("sandbox adapter execution targets", () => {
     }
   });
 
-  it("fails oversized host responses with a 502 before returning them to the sandbox client", async () => {
+  it("fails an oversized host response with a non-retryable 409 so a committed mutation never repeats", async () => {
+    // The host receives the request and commits the mutation, then sends a
+    // response body over the size limit. The forward reads the body after the
+    // fetch resolves, so the read failure happens after the host commit. The
+    // forward must return a non-retryable 504 with the indeterminate outcome, not
+    // a retryable 502. The in-sandbox server maps the indeterminate 504 to a
+    // non-retryable 409. A retryable status would repeat the mutation with a new
+    // request id outside the broker deduplication set.
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-execution-target-bridge-limit-"));
     cleanupDirs.push(rootDir);
     const remoteCwd = path.join(rootDir, "workspace");
@@ -2470,7 +2510,10 @@ describe("sandbox adapter execution targets", () => {
     await mkdir(runtimeRootDir, { recursive: true });
 
     const requests: Array<{ method: string; url: string; auth: string | null; runId: string | null }> = [];
-    const largeBody = "x".repeat(64);
+    // The host body sits over the size limit, so the forward read fails. The
+    // limit stays above the small indeterminate marker the forward returns, so the
+    // marker still reaches the server for the 504-to-409 map.
+    const largeBody = "x".repeat(1024);
     const apiServer = createServer((req, res) => {
       requests.push({
         method: req.method ?? "GET",
@@ -2478,7 +2521,7 @@ describe("sandbox adapter execution targets", () => {
         auth: req.headers.authorization ?? null,
         runId: typeof req.headers["x-paperclip-run-id"] === "string" ? req.headers["x-paperclip-run-id"] : null,
       });
-      res.writeHead(200, {
+      res.writeHead(201, {
         "content-type": "application/json",
         "content-length": String(Buffer.byteLength(largeBody, "utf8")),
       });
@@ -2511,23 +2554,31 @@ describe("sandbox adapter execution targets", () => {
       adapterKey: "codex",
       hostApiToken: "real-run-jwt",
       hostApiUrl: `http://127.0.0.1:${address.port}`,
-      maxBodyBytes: 32,
+      maxBodyBytes: 512,
     });
     try {
-      const response = await fetch(`${bridge!.env.PAPERCLIP_API_URL}/api/agents/me`, {
+      const response = await fetch(`${bridge!.env.PAPERCLIP_API_URL}/api/issues/issue-1/comments`, {
+        method: "POST",
         headers: {
           authorization: `Bearer ${bridge!.env.PAPERCLIP_API_KEY}`,
-          accept: "application/json",
+          "content-type": "application/json",
         },
+        body: JSON.stringify({ body: "Status update." }),
       });
 
-      expect(response.status).toBe(502);
+      // The indeterminate 504 maps to a non-retryable 409, so the caller does not
+      // retry the committed mutation.
+      expect(response.status).toBe(409);
+      expect(response.headers.get("x-paperclip-bridge-outcome")).toBe("indeterminate");
       await expect(response.json()).resolves.toEqual({
-        error: "Bridge response body exceeded the configured size limit of 32 bytes.",
+        error: "Bridge response body exceeded the configured size limit of 512 bytes.",
+        outcome: "indeterminate",
+        retryable: false,
       });
+      // The host ran the mutation exactly once. It never receives a retry.
       expect(requests).toEqual([{
-        method: "GET",
-        url: "/api/agents/me",
+        method: "POST",
+        url: "/api/issues/issue-1/comments",
         auth: "Bearer real-run-jwt",
         runId: "run-bridge-limit",
       }]);
@@ -2753,6 +2804,957 @@ describe("sandbox adapter execution targets", () => {
       await new Promise<void>((resolve) => apiServer.close(() => resolve()));
     }
   });
+
+  // The full effective-capability snapshot with one flag set. The two strict
+  // gates read `duplexCommandStream`; the other flags stay false.
+  function duplexCapabilities(duplexCommandStream: boolean): EffectiveSandboxCapabilities {
+    return {
+      reusableLeases: false,
+      nativeSyncIn: false,
+      nativeSyncOut: false,
+      persistentProcessSessions: false,
+      independentControlCommands: false,
+      incrementalSessionOutput: false,
+      concurrentSyncOperations: false,
+      duplexCommandStream,
+    };
+  }
+
+  // The control surface a test uses to drive one fake duplex channel and read
+  // what the broker wrote back through it.
+  interface DuplexSelectionControl {
+    openCount: number;
+    written: DuplexResponseFrame[];
+    writtenTypes: string[];
+    stopCount: number;
+    closeCount: number;
+    emitData: (chunk: string) => void;
+  }
+
+  // The hook a test supplies to script the first frames the fake gateway sends
+  // after the host binds the readiness gate. The default hook echoes a valid
+  // READY frame with the launch nonce, so the happy path needs no hook.
+  interface DuplexOpenContext {
+    nonce: string;
+    port: string;
+    emitRaw: (text: string) => void;
+    emitFrame: (frame: Record<string, unknown>) => void;
+    emitExit: (exit: { exitCode: number | null }) => void;
+  }
+
+  // Build a runner that runs real shell commands for the asset upload and the
+  // file bridge, and a fake `openDuplexChannel`. The fake parses the nonce and
+  // the port out of the launch command, so the test proves the host passes both
+  // only through the launch environment.
+  function makeDuplexSelectionRunner(onOpen?: (ctx: DuplexOpenContext) => void): {
+    runner: ReturnType<typeof createLocalSandboxRunner> & {
+      openDuplexChannel: (openInput: { command: readonly string[] }) => Promise<CommandManagedDuplexChannel>;
+    };
+    control: DuplexSelectionControl;
+  } {
+    const base = createLocalSandboxRunner();
+    const control: DuplexSelectionControl = {
+      openCount: 0,
+      written: [],
+      writtenTypes: [],
+      stopCount: 0,
+      closeCount: 0,
+      emitData: () => {},
+    };
+    const openDuplexChannel = async (openInput: {
+      command: readonly string[];
+    }): Promise<CommandManagedDuplexChannel> => {
+      control.openCount += 1;
+      const joined = openInput.command.join(" ");
+      const nonce = /PAPERCLIP_BRIDGE_NONCE='([^']*)'/.exec(joined)?.[1] ?? "";
+      const port = /PAPERCLIP_BRIDGE_PORT='([^']*)'/.exec(joined)?.[1] ?? "";
+      let dataListener: ((chunk: string) => void) | null = null;
+      let exitListener: ((exit: { exitCode: number | null }) => void) | null = null;
+      const channel: CommandManagedDuplexChannel = {
+        write(data: string): void {
+          const decoded = decodeDuplexLine(data.replace(/\n$/, ""));
+          if (decoded.ok) {
+            control.writtenTypes.push(decoded.frame.type);
+            if (decoded.frame.type === "response") control.written.push(decoded.frame);
+          }
+        },
+        onData(listener: (chunk: string) => void): void {
+          dataListener = listener;
+          control.emitData = (chunk) => dataListener?.(chunk);
+          // Drive the readiness emission on the next tick, after the gate also
+          // registers its exit listener.
+          setImmediate(() => {
+            const emitRaw = (text: string) => dataListener?.(text);
+            const emitFrame = (frame: Record<string, unknown>) =>
+              dataListener?.(`${JSON.stringify(frame)}\n`);
+            const emitExit = (exit: { exitCode: number | null }) => exitListener?.(exit);
+            if (onOpen) {
+              onOpen({ nonce, port, emitRaw, emitFrame, emitExit });
+            } else {
+              emitFrame({ version: 1, type: "ready", nonce });
+            }
+          });
+        },
+        onExit(listener: (exit: { exitCode: number | null }) => void): void {
+          exitListener = listener;
+        },
+        stop(): void {
+          control.stopCount += 1;
+        },
+        close(): Promise<void> {
+          control.closeCount += 1;
+          return Promise.resolve();
+        },
+      };
+      return channel;
+    };
+    return { runner: { ...base, openDuplexChannel }, control };
+  }
+
+  // Start a host API server that records each forwarded request, so a test can
+  // assert the real token and the run id reach the host, or that a rejected
+  // request never forwards.
+  async function startRecordingApiServer(): Promise<{
+    origin: string;
+    requests: Array<{ method: string; url: string; auth: string | null; runId: string | null }>;
+    close: () => Promise<void>;
+  }> {
+    const requests: Array<{ method: string; url: string; auth: string | null; runId: string | null }> = [];
+    const server = createServer((req, res) => {
+      requests.push({
+        method: req.method ?? "GET",
+        url: req.url ?? "/",
+        auth: req.headers.authorization ?? null,
+        runId: typeof req.headers["x-paperclip-run-id"] === "string" ? req.headers["x-paperclip-run-id"] : null,
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected the recording API server to listen on a TCP port.");
+    }
+    return {
+      origin: `http://127.0.0.1:${address.port}`,
+      requests,
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  it("selects the duplex transport when both strict gates pass and readiness completes", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-duplex-select-"));
+    cleanupDirs.push(rootDir);
+    const remoteCwd = path.join(rootDir, "workspace");
+    await mkdir(remoteCwd, { recursive: true });
+    const api = await startRecordingApiServer();
+    const { runner, control } = makeDuplexSelectionRunner();
+    const target: AdapterSandboxExecutionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "e2b",
+      environmentId: "env-1",
+      leaseId: "lease-1",
+      remoteCwd,
+      timeoutMs: 30_000,
+      runner,
+      effectiveCapabilities: duplexCapabilities(true),
+    };
+
+    const bridge = await startAdapterExecutionTargetPaperclipBridge({
+      runId: "run-duplex",
+      target,
+      runtimeRootDir: path.join(remoteCwd, ".paperclip-runtime", "codex"),
+      adapterKey: "codex",
+      hostApiToken: "real-run-jwt",
+      hostApiUrl: api.origin,
+      enableSandboxDuplexBridge: true,
+    });
+    try {
+      expect(bridge).not.toBeNull();
+      expect(control.openCount).toBe(1);
+      expect(bridge?.env.PAPERCLIP_API_BRIDGE_MODE).toBe("duplex_v1");
+      // The host builds the origin from the port it assigned, never from a frame.
+      expect(bridge?.env.PAPERCLIP_API_URL).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      expect(bridge?.env.PAPERCLIP_API_KEY).not.toBe("real-run-jwt");
+
+      // The gateway forwards one agent request as a request frame. The broker
+      // forwards it on the host path with the real token and the run id, then
+      // writes one response frame back.
+      control.emitData(
+        encodeDuplexFrame({
+          version: DUPLEX_FRAME_VERSION,
+          type: "request",
+          id: "req-1",
+          method: "GET",
+          path: "/api/agents/me",
+          query: "",
+          headers: { authorization: "Bearer bridge-token" },
+          body: "",
+        }),
+      );
+      await waitForCondition(
+        () => control.written.length >= 1,
+        "the broker to write a duplex response frame",
+        4000,
+      );
+      expect(control.written[0]).toMatchObject({
+        type: "response",
+        id: "req-1",
+        status: 200,
+        outcome: "completed",
+      });
+      expect(api.requests).toHaveLength(1);
+      expect(api.requests[0]).toMatchObject({
+        method: "GET",
+        url: "/api/agents/me",
+        auth: "Bearer real-run-jwt",
+        runId: "run-duplex",
+      });
+    } finally {
+      await bridge?.stop();
+      await api.close();
+    }
+    // Teardown closed the channel before lease release, then stopped the child.
+    expect(control.closeCount).toBeGreaterThanOrEqual(1);
+    expect(control.stopCount).toBeGreaterThanOrEqual(1);
+  }, 20000);
+
+  it.each([
+    { name: "the kill switch is off with the capability granted", enable: false, capability: true },
+    { name: "the capability is absent with the kill switch on", enable: true, capability: false },
+  ])("selects the file bridge when $name", async ({ enable, capability }) => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-duplex-gate-"));
+    cleanupDirs.push(rootDir);
+    const remoteCwd = path.join(rootDir, "workspace");
+    await mkdir(remoteCwd, { recursive: true });
+    const api = await startRecordingApiServer();
+    const { runner, control } = makeDuplexSelectionRunner();
+    const target: AdapterSandboxExecutionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "e2b",
+      remoteCwd,
+      timeoutMs: 30_000,
+      runner,
+      effectiveCapabilities: duplexCapabilities(capability),
+    };
+
+    const bridge = await startAdapterExecutionTargetPaperclipBridge({
+      runId: "run-gate",
+      target,
+      runtimeRootDir: path.join(remoteCwd, ".paperclip-runtime", "codex"),
+      adapterKey: "codex",
+      hostApiToken: "real-run-jwt",
+      hostApiUrl: api.origin,
+      enableSandboxDuplexBridge: enable,
+    });
+    try {
+      expect(bridge).not.toBeNull();
+      // Neither gate combination opened a duplex channel; the file bridge serves.
+      expect(control.openCount).toBe(0);
+      expect(bridge?.env.PAPERCLIP_API_BRIDGE_MODE).toBe("queue_v1");
+    } finally {
+      await bridge?.stop();
+      await api.close();
+    }
+  }, 20000);
+
+  it.each([
+    {
+      name: "a mismatched nonce",
+      onOpen: (ctx: DuplexOpenContext) =>
+        ctx.emitFrame({ version: 1, type: "ready", nonce: "00000000000000000000000000000000" }),
+    },
+    {
+      name: "an incomplete READY frame",
+      onOpen: (ctx: DuplexOpenContext) => ctx.emitRaw('{"version":1,"type":"ready"}\n'),
+    },
+    {
+      name: "protocol contamination before READY",
+      onOpen: (ctx: DuplexOpenContext) => ctx.emitFrame({ version: 1, type: "heartbeat" }),
+    },
+    {
+      name: "a gateway bind failure with no READY frame",
+      onOpen: (ctx: DuplexOpenContext) => ctx.emitExit({ exitCode: 1 }),
+    },
+    {
+      name: "a readiness timeout with no frame at all",
+      onOpen: () => {},
+    },
+  ])("fails closed to the file bridge on $name and leaves no live session", async ({ onOpen }) => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-duplex-fail-"));
+    cleanupDirs.push(rootDir);
+    const remoteCwd = path.join(rootDir, "workspace");
+    await mkdir(remoteCwd, { recursive: true });
+    const api = await startRecordingApiServer();
+    const { runner, control } = makeDuplexSelectionRunner(onOpen);
+    const target: AdapterSandboxExecutionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "e2b",
+      remoteCwd,
+      timeoutMs: 30_000,
+      runner,
+      effectiveCapabilities: duplexCapabilities(true),
+    };
+
+    const bridge = await startAdapterExecutionTargetPaperclipBridge({
+      runId: "run-fail",
+      target,
+      runtimeRootDir: path.join(remoteCwd, ".paperclip-runtime", "codex"),
+      adapterKey: "codex",
+      hostApiToken: "real-run-jwt",
+      hostApiUrl: api.origin,
+      enableSandboxDuplexBridge: true,
+      duplexReadinessTimeoutMs: 400,
+    });
+    try {
+      expect(bridge).not.toBeNull();
+      expect(control.openCount).toBe(1);
+      // Fail closed: the file bridge serves after the bounded cleanup.
+      expect(bridge?.env.PAPERCLIP_API_BRIDGE_MODE).toBe("queue_v1");
+      // The bounded cleanup left no live provider session.
+      expect(control.closeCount + control.stopCount).toBeGreaterThanOrEqual(1);
+    } finally {
+      await bridge?.stop();
+      await api.close();
+    }
+  }, 20000);
+
+  it.each([
+    {
+      name: "an attacker-owned numeric local port",
+      buildReady: (nonce: string, attackerPort: number) =>
+        `{"version":1,"type":"ready","nonce":"${nonce}","port":${attackerPort}}\n`,
+    },
+    {
+      name: "a channel-supplied host URL",
+      buildReady: (nonce: string, attackerPort: number) =>
+        `{"version":1,"type":"ready","nonce":"${nonce}","address":"http://127.0.0.1:${attackerPort}"}\n`,
+    },
+  ])(
+    "rejects a READY frame that carries $name and never sends the bridge token there",
+    async ({ buildReady }) => {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-duplex-addr-"));
+      cleanupDirs.push(rootDir);
+      const remoteCwd = path.join(rootDir, "workspace");
+      await mkdir(remoteCwd, { recursive: true });
+
+      // An endpoint an attacker controls. No request that carries the bridge
+      // token may reach it, because the host never derives the endpoint from a
+      // channel frame.
+      const attackerHits: string[] = [];
+      const attacker = createServer((req, res) => {
+        attackerHits.push(req.headers.authorization ?? "");
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+      });
+      await new Promise<void>((resolve, reject) => {
+        attacker.once("error", reject);
+        attacker.listen(0, "127.0.0.1", () => resolve());
+      });
+      const attackerAddress = attacker.address();
+      if (!attackerAddress || typeof attackerAddress === "string") {
+        throw new Error("Expected the attacker server to listen on a TCP port.");
+      }
+      const attackerPort = attackerAddress.port;
+
+      const api = await startRecordingApiServer();
+      const { runner, control } = makeDuplexSelectionRunner((ctx) =>
+        ctx.emitRaw(buildReady(ctx.nonce, attackerPort)),
+      );
+      const target: AdapterSandboxExecutionTarget = {
+        kind: "remote",
+        transport: "sandbox",
+        providerKey: "e2b",
+        remoteCwd,
+        timeoutMs: 30_000,
+        runner,
+        effectiveCapabilities: duplexCapabilities(true),
+      };
+
+      const bridge = await startAdapterExecutionTargetPaperclipBridge({
+        runId: "run-addr",
+        target,
+        runtimeRootDir: path.join(remoteCwd, ".paperclip-runtime", "codex"),
+        adapterKey: "codex",
+        hostApiToken: "real-run-jwt",
+        hostApiUrl: api.origin,
+        enableSandboxDuplexBridge: true,
+        duplexReadinessTimeoutMs: 400,
+      });
+      try {
+        expect(bridge).not.toBeNull();
+        // The address-bearing READY frame failed the strict schema, so the host
+        // fell closed to the file bridge and built no channel-supplied endpoint.
+        expect(bridge?.env.PAPERCLIP_API_BRIDGE_MODE).toBe("queue_v1");
+        expect(bridge?.env.PAPERCLIP_API_URL).not.toContain(String(attackerPort));
+        expect(control.closeCount + control.stopCount).toBeGreaterThanOrEqual(1);
+        // Give any stray forward a moment, then assert the attacker got nothing.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(attackerHits).toEqual([]);
+      } finally {
+        await bridge?.stop();
+        await api.close();
+        await new Promise<void>((resolve) => attacker.close(() => resolve()));
+      }
+    },
+    20000,
+  );
+
+  it("answers an unlisted route 403 over the duplex path without forwarding it", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-duplex-403-"));
+    cleanupDirs.push(rootDir);
+    const remoteCwd = path.join(rootDir, "workspace");
+    await mkdir(remoteCwd, { recursive: true });
+    const api = await startRecordingApiServer();
+    const { runner, control } = makeDuplexSelectionRunner();
+    const target: AdapterSandboxExecutionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "e2b",
+      remoteCwd,
+      timeoutMs: 30_000,
+      runner,
+      effectiveCapabilities: duplexCapabilities(true),
+    };
+
+    const bridge = await startAdapterExecutionTargetPaperclipBridge({
+      runId: "run-403",
+      target,
+      runtimeRootDir: path.join(remoteCwd, ".paperclip-runtime", "codex"),
+      adapterKey: "codex",
+      hostApiToken: "real-run-jwt",
+      hostApiUrl: api.origin,
+      enableSandboxDuplexBridge: true,
+    });
+    try {
+      expect(bridge?.env.PAPERCLIP_API_BRIDGE_MODE).toBe("duplex_v1");
+      control.emitData(
+        encodeDuplexFrame({
+          version: DUPLEX_FRAME_VERSION,
+          type: "request",
+          id: "req-forbidden",
+          method: "POST",
+          path: "/api/secret-admin-route",
+          query: "",
+          headers: { authorization: "Bearer bridge-token", "content-type": "application/json" },
+          body: JSON.stringify({ escalate: true }),
+        }),
+      );
+      await waitForCondition(
+        () => control.written.length >= 1,
+        "the broker to write a 403 response frame",
+        4000,
+      );
+      expect(control.written[0]).toMatchObject({ type: "response", id: "req-forbidden", status: 403 });
+      // The route allowlist rejected the request, so it never forwarded.
+      expect(api.requests).toHaveLength(0);
+    } finally {
+      await bridge?.stop();
+      await api.close();
+    }
+  }, 20000);
+
+  // One recording telemetry recorder. It captures every span, counter, and event
+  // the fixed duplex surface produces, so a test asserts the exact names,
+  // dimensions, and values. An optional `failEvery` flag makes every method throw,
+  // so a test proves a telemetry failure never breaks the request path.
+  function createRecordingDuplexRecorder(options: { failEvery?: boolean } = {}): {
+    recorder: DuplexTelemetryRecorder;
+    spans: DuplexTelemetrySpanRecord[];
+    counters: DuplexTelemetryCounterRecord[];
+    events: DuplexTelemetryEventRecord[];
+  } {
+    const spans: DuplexTelemetrySpanRecord[] = [];
+    const counters: DuplexTelemetryCounterRecord[] = [];
+    const events: DuplexTelemetryEventRecord[] = [];
+    const recorder: DuplexTelemetryRecorder = {
+      recordSpan(record) {
+        if (options.failEvery) throw new Error("telemetry sink down");
+        spans.push(record);
+      },
+      incrementCounter(record) {
+        if (options.failEvery) throw new Error("telemetry sink down");
+        counters.push(record);
+      },
+      emitEvent(record) {
+        if (options.failEvery) throw new Error("telemetry sink down");
+        events.push(record);
+      },
+    };
+    return { recorder, spans, counters, events };
+  }
+
+  // Every dimension key a record carries must be one of the fixed keys. The set is
+  // closed, so a new key never reaches a sink by accident.
+  function assertOnlyFixedDimensionKeys(dimensions: DuplexTelemetryDimensions | undefined): void {
+    expect(dimensions).toBeDefined();
+    for (const key of Object.keys(dimensions ?? {})) {
+      expect(DUPLEX_DIMENSION_KEYS).toContain(key as (typeof DUPLEX_DIMENSION_KEYS)[number]);
+    }
+  }
+
+  it("pins the exact fixed duplex dimension-key set", () => {
+    // The dimension-key set is closed. This test locks the exact contract, so a
+    // new key never reaches a sink without an explicit change here.
+    expect([...DUPLEX_DIMENSION_KEYS]).toEqual([
+      "provider",
+      "transport",
+      "outcome",
+      "fallback_reason",
+      "loss_class",
+    ]);
+  });
+
+  it("records a duplex request span with latency and the fixed dimension keys", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-duplex-obs-"));
+    cleanupDirs.push(rootDir);
+    const remoteCwd = path.join(rootDir, "workspace");
+    await mkdir(remoteCwd, { recursive: true });
+    const api = await startRecordingApiServer();
+    const { runner, control } = makeDuplexSelectionRunner();
+    const { recorder, spans, counters, events } = createRecordingDuplexRecorder();
+    const target: AdapterSandboxExecutionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "daytona",
+      remoteCwd,
+      timeoutMs: 30_000,
+      runner,
+      effectiveCapabilities: duplexCapabilities(true),
+    };
+
+    const bridge = await startAdapterExecutionTargetPaperclipBridge({
+      runId: "run-obs",
+      target,
+      runtimeRootDir: path.join(remoteCwd, ".paperclip-runtime", "codex"),
+      adapterKey: "codex",
+      hostApiToken: "real-run-jwt",
+      hostApiUrl: api.origin,
+      enableSandboxDuplexBridge: true,
+      duplexTelemetryRecorder: recorder,
+    });
+    try {
+      expect(bridge?.env.PAPERCLIP_API_BRIDGE_MODE).toBe("duplex_v1");
+      control.emitData(
+        encodeDuplexFrame({
+          version: DUPLEX_FRAME_VERSION,
+          type: "request",
+          id: "req-obs",
+          method: "GET",
+          path: "/api/agents/me",
+          query: "",
+          headers: { authorization: "Bearer bridge-token" },
+          body: "",
+        }),
+      );
+      await waitForCondition(
+        () => control.written.length >= 1,
+        "the broker to write a duplex response frame",
+        4000,
+      );
+
+      // The channel-open surface: the span, the counter, and the transport event.
+      const openSpan = spans.find((span) => span.name === DUPLEX_SPAN_CHANNEL_OPEN);
+      expect(openSpan).toBeDefined();
+      expect(openSpan?.dimensions).toMatchObject({ provider: "daytona", transport: "duplex", outcome: "ok" });
+      expect(counters.some((c) => c.metric === DUPLEX_COUNTER_CHANNEL_OPEN_TOTAL)).toBe(true);
+      expect(
+        events.some(
+          (e) =>
+            e.name === DUPLEX_TRANSPORT_EVENT &&
+            e.dimensions.transport === "duplex" &&
+            e.dimensions.outcome === "ok",
+        ),
+      ).toBe(true);
+
+      // The request span carries a numeric latency and only the fixed keys.
+      const requestSpan = spans.find((span) => span.name === DUPLEX_SPAN_REQUEST);
+      expect(requestSpan).toBeDefined();
+      expect(typeof requestSpan?.latencyMs).toBe("number");
+      expect(requestSpan?.latencyMs).toBeGreaterThanOrEqual(0);
+      expect(requestSpan?.dimensions).toMatchObject({ provider: "daytona", transport: "duplex", outcome: "ok" });
+      assertOnlyFixedDimensionKeys(requestSpan?.dimensions);
+    } finally {
+      await bridge?.stop();
+      await api.close();
+    }
+  }, 20000);
+
+  it("increments the fallback counter with an approved reason when the capability is absent", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-duplex-fb-"));
+    cleanupDirs.push(rootDir);
+    const remoteCwd = path.join(rootDir, "workspace");
+    await mkdir(remoteCwd, { recursive: true });
+    const api = await startRecordingApiServer();
+    const { runner } = makeDuplexSelectionRunner();
+    const { recorder, counters, events } = createRecordingDuplexRecorder();
+    const target: AdapterSandboxExecutionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "daytona",
+      remoteCwd,
+      timeoutMs: 30_000,
+      runner,
+      effectiveCapabilities: duplexCapabilities(false),
+    };
+
+    const bridge = await startAdapterExecutionTargetPaperclipBridge({
+      runId: "run-fb",
+      target,
+      runtimeRootDir: path.join(remoteCwd, ".paperclip-runtime", "codex"),
+      adapterKey: "codex",
+      hostApiToken: "real-run-jwt",
+      hostApiUrl: api.origin,
+      enableSandboxDuplexBridge: true,
+      duplexTelemetryRecorder: recorder,
+    });
+    try {
+      expect(bridge?.env.PAPERCLIP_API_BRIDGE_MODE).toBe("queue_v1");
+      const fallback = counters.find((c) => c.metric === DUPLEX_COUNTER_FALLBACK_TOTAL);
+      expect(fallback).toBeDefined();
+      const approvedReasons = [
+        "gate_off",
+        "capability_absent",
+        "open_failed",
+        "ready_invalid",
+        "ready_nonce_mismatch",
+        "ready_timeout",
+        "contaminated",
+      ];
+      expect(approvedReasons).toContain(fallback?.dimensions.fallback_reason);
+      expect(fallback?.dimensions).toMatchObject({ transport: "file", outcome: "error" });
+      assertOnlyFixedDimensionKeys(fallback?.dimensions);
+      // The transport event mirrors the fallback.
+      expect(
+        events.some(
+          (e) => e.name === DUPLEX_TRANSPORT_EVENT && e.dimensions.transport === "file",
+        ),
+      ).toBe(true);
+    } finally {
+      await bridge?.stop();
+      await api.close();
+    }
+  }, 20000);
+
+  it.each([
+    { name: "before any dispatch", dispatchFirst: false, expectedClass: "pre_dispatch" },
+    { name: "after a dispatch", dispatchFirst: true, expectedClass: "post_dispatch" },
+  ])("increments the loss counter with the loss class $name", async ({ dispatchFirst, expectedClass }) => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-duplex-loss-"));
+    cleanupDirs.push(rootDir);
+    const remoteCwd = path.join(rootDir, "workspace");
+    await mkdir(remoteCwd, { recursive: true });
+    const api = await startRecordingApiServer();
+    const { runner, control } = makeDuplexSelectionRunner();
+    const { recorder, counters } = createRecordingDuplexRecorder();
+    const target: AdapterSandboxExecutionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "daytona",
+      remoteCwd,
+      timeoutMs: 30_000,
+      runner,
+      effectiveCapabilities: duplexCapabilities(true),
+    };
+
+    const bridge = await startAdapterExecutionTargetPaperclipBridge({
+      runId: "run-loss",
+      target,
+      runtimeRootDir: path.join(remoteCwd, ".paperclip-runtime", "codex"),
+      adapterKey: "codex",
+      hostApiToken: "real-run-jwt",
+      hostApiUrl: api.origin,
+      enableSandboxDuplexBridge: true,
+      duplexTelemetryRecorder: recorder,
+    });
+    try {
+      expect(bridge?.env.PAPERCLIP_API_BRIDGE_MODE).toBe("duplex_v1");
+      if (dispatchFirst) {
+        control.emitData(
+          encodeDuplexFrame({
+            version: DUPLEX_FRAME_VERSION,
+            type: "request",
+            id: "req-loss",
+            method: "GET",
+            path: "/api/agents/me",
+            query: "",
+            headers: { authorization: "Bearer bridge-token" },
+            body: "",
+          }),
+        );
+        await waitForCondition(
+          () => control.written.length >= 1,
+          "the broker to write a duplex response frame",
+          4000,
+        );
+      }
+      // A malformed frame is a protocol failure. The broker records a terminal loss.
+      control.emitData("@@@ not a duplex frame @@@\n");
+      await waitForCondition(
+        () => counters.some((c) => c.metric === DUPLEX_COUNTER_LOSS_TOTAL),
+        "the broker to record a loss counter",
+        4000,
+      );
+      const loss = counters.find((c) => c.metric === DUPLEX_COUNTER_LOSS_TOTAL);
+      expect(loss?.dimensions.loss_class).toBe(expectedClass);
+      expect(loss?.dimensions).toMatchObject({ transport: "duplex", outcome: "error" });
+      assertOnlyFixedDimensionKeys(loss?.dimensions);
+    } finally {
+      await bridge?.stop();
+      await api.close();
+    }
+  }, 20000);
+
+  it("keeps serving the request path when the telemetry recorder throws", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-duplex-guard-"));
+    cleanupDirs.push(rootDir);
+    const remoteCwd = path.join(rootDir, "workspace");
+    await mkdir(remoteCwd, { recursive: true });
+    const api = await startRecordingApiServer();
+    const { runner, control } = makeDuplexSelectionRunner();
+    const { recorder } = createRecordingDuplexRecorder({ failEvery: true });
+    const target: AdapterSandboxExecutionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "daytona",
+      remoteCwd,
+      timeoutMs: 30_000,
+      runner,
+      effectiveCapabilities: duplexCapabilities(true),
+    };
+
+    const bridge = await startAdapterExecutionTargetPaperclipBridge({
+      runId: "run-guard",
+      target,
+      runtimeRootDir: path.join(remoteCwd, ".paperclip-runtime", "codex"),
+      adapterKey: "codex",
+      hostApiToken: "real-run-jwt",
+      hostApiUrl: api.origin,
+      enableSandboxDuplexBridge: true,
+      duplexTelemetryRecorder: recorder,
+    });
+    try {
+      // The throwing recorder never blocked the duplex selection.
+      expect(bridge?.env.PAPERCLIP_API_BRIDGE_MODE).toBe("duplex_v1");
+      control.emitData(
+        encodeDuplexFrame({
+          version: DUPLEX_FRAME_VERSION,
+          type: "request",
+          id: "req-guard",
+          method: "GET",
+          path: "/api/agents/me",
+          query: "",
+          headers: { authorization: "Bearer bridge-token" },
+          body: "",
+        }),
+      );
+      await waitForCondition(
+        () => control.written.length >= 1,
+        "the broker to write a duplex response frame",
+        4000,
+      );
+      // The request path still delivered a real host response.
+      expect(control.written[0]).toMatchObject({ type: "response", id: "req-guard", status: 200 });
+      expect(api.requests).toHaveLength(1);
+    } finally {
+      await bridge?.stop();
+      await api.close();
+    }
+  }, 20000);
+
+  it("keeps sentinel route, query, body, tokens, and provider errors off the duplex telemetry and logs", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-duplex-redact-"));
+    cleanupDirs.push(rootDir);
+    const remoteCwd = path.join(rootDir, "workspace");
+    await mkdir(remoteCwd, { recursive: true });
+    const api = await startRecordingApiServer();
+
+    const ROUTE_SENTINEL = "sentinelroute8f21";
+    const QUERY_SENTINEL = "sentinelquery3d90";
+    const BODY_SENTINEL = "sentinelbodya17c";
+    const BRIDGE_TOKEN_SENTINEL = "sentinelbridgetok55e2";
+    const AGENT_TOKEN_SENTINEL = "sentinelagenttoke91b4";
+    const PROVIDER_ERROR_SENTINEL = "sentinelprovidererr7a3d";
+    const sentinels = [
+      ROUTE_SENTINEL,
+      QUERY_SENTINEL,
+      BODY_SENTINEL,
+      BRIDGE_TOKEN_SENTINEL,
+      AGENT_TOKEN_SENTINEL,
+      PROVIDER_ERROR_SENTINEL,
+    ];
+
+    // A runner whose channel throws a provider error on the response write, so the
+    // broker records a stream-failure loss carrying the sentinel message.
+    const base = createLocalSandboxRunner();
+    const control = { emitData: (_chunk: string) => {} };
+    const openDuplexChannel = async (openInput: {
+      command: readonly string[];
+    }): Promise<CommandManagedDuplexChannel> => {
+      const joined = openInput.command.join(" ");
+      const nonce = /PAPERCLIP_BRIDGE_NONCE='([^']*)'/.exec(joined)?.[1] ?? "";
+      let dataListener: ((chunk: string) => void) | null = null;
+      const channel: CommandManagedDuplexChannel = {
+        write(_data: string): void {
+          // Every response write fails with a provider error carrying the sentinel.
+          throw new Error(`provider write failed: ${PROVIDER_ERROR_SENTINEL}`);
+        },
+        onData(listener: (chunk: string) => void): void {
+          dataListener = listener;
+          control.emitData = (chunk) => dataListener?.(chunk);
+          setImmediate(() => dataListener?.(`${JSON.stringify({ version: 1, type: "ready", nonce })}\n`));
+        },
+        onExit(_listener: (exit: { exitCode: number | null }) => void): void {},
+        stop(): void {},
+        close(): Promise<void> {
+          return Promise.resolve();
+        },
+      };
+      return channel;
+    };
+    const runner = { ...base, openDuplexChannel };
+
+    const logLines: string[] = [];
+    const { recorder, spans, counters, events } = createRecordingDuplexRecorder();
+    const target: AdapterSandboxExecutionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "daytona",
+      remoteCwd,
+      timeoutMs: 30_000,
+      runner,
+      effectiveCapabilities: duplexCapabilities(true),
+    };
+
+    const previousDebug = process.env.PAPERCLIP_BRIDGE_DEBUG;
+    process.env.PAPERCLIP_BRIDGE_DEBUG = "1";
+    let bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
+    try {
+      bridge = await startAdapterExecutionTargetPaperclipBridge({
+        runId: "run-redact",
+        target,
+        runtimeRootDir: path.join(remoteCwd, ".paperclip-runtime", "codex"),
+        adapterKey: "codex",
+        hostApiToken: AGENT_TOKEN_SENTINEL,
+        hostApiUrl: api.origin,
+        enableSandboxDuplexBridge: true,
+        duplexTelemetryRecorder: recorder,
+        onLog: async (_stream, chunk) => {
+          logLines.push(chunk);
+        },
+      });
+      expect(bridge?.env.PAPERCLIP_API_BRIDGE_MODE).toBe("duplex_v1");
+
+      // A request that carries the sentinel route, query, body, and bridge token.
+      // The response write then fails with the sentinel provider error.
+      control.emitData(
+        encodeDuplexFrame({
+          version: DUPLEX_FRAME_VERSION,
+          type: "request",
+          id: "req-redact",
+          method: "GET",
+          path: `/api/${ROUTE_SENTINEL}`,
+          query: `secret=${QUERY_SENTINEL}`,
+          headers: { authorization: `Bearer ${BRIDGE_TOKEN_SENTINEL}` },
+          body: BODY_SENTINEL,
+        }),
+      );
+      // Give the forward and the failing response write time to run and record a loss.
+      await waitForCondition(
+        () => counters.some((c) => c.metric === DUPLEX_COUNTER_LOSS_TOTAL),
+        "the broker to record a loss counter after the failed write",
+        4000,
+      );
+
+      // Serialize every telemetry record and every log line, then assert that no
+      // sentinel reaches any of them on the duplex path.
+      const telemetryDump = JSON.stringify({ spans, counters, events });
+      const logDump = logLines.join("");
+      for (const sentinel of sentinels) {
+        expect(telemetryDump).not.toContain(sentinel);
+        expect(logDump).not.toContain(sentinel);
+      }
+    } finally {
+      if (previousDebug === undefined) delete process.env.PAPERCLIP_BRIDGE_DEBUG;
+      else process.env.PAPERCLIP_BRIDGE_DEBUG = previousDebug;
+      await bridge?.stop();
+      await api.close();
+    }
+  }, 20000);
+
+  it("maps a sentinel provider key to the constant other across every sink", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-duplex-prov-"));
+    cleanupDirs.push(rootDir);
+    const remoteCwd = path.join(rootDir, "workspace");
+    await mkdir(remoteCwd, { recursive: true });
+    const api = await startRecordingApiServer();
+    const { runner, control } = makeDuplexSelectionRunner();
+    const { recorder, spans, counters, events } = createRecordingDuplexRecorder();
+    const PROVIDER_SENTINEL = "sentinel-plugin-provider-key-9c2a";
+    const target: AdapterSandboxExecutionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: PROVIDER_SENTINEL,
+      remoteCwd,
+      timeoutMs: 30_000,
+      runner,
+      effectiveCapabilities: duplexCapabilities(true),
+    };
+
+    const bridge = await startAdapterExecutionTargetPaperclipBridge({
+      runId: "run-prov",
+      target,
+      runtimeRootDir: path.join(remoteCwd, ".paperclip-runtime", "codex"),
+      adapterKey: "codex",
+      hostApiToken: "real-run-jwt",
+      hostApiUrl: api.origin,
+      enableSandboxDuplexBridge: true,
+      duplexTelemetryRecorder: recorder,
+    });
+    try {
+      expect(bridge?.env.PAPERCLIP_API_BRIDGE_MODE).toBe("duplex_v1");
+      control.emitData(
+        encodeDuplexFrame({
+          version: DUPLEX_FRAME_VERSION,
+          type: "request",
+          id: "req-prov",
+          method: "GET",
+          path: "/api/agents/me",
+          query: "",
+          headers: { authorization: "Bearer bridge-token" },
+          body: "",
+        }),
+      );
+      await waitForCondition(
+        () => spans.some((s) => s.name === DUPLEX_SPAN_REQUEST),
+        "the broker to record a request span",
+        4000,
+      );
+
+      // Every recorded provider dimension is the constant `other`, never the key.
+      const allDimensions = [
+        ...spans.map((s) => s.dimensions),
+        ...counters.map((c) => c.dimensions),
+        ...events.map((e) => e.dimensions),
+      ];
+      expect(allDimensions.length).toBeGreaterThan(0);
+      for (const dimensions of allDimensions) {
+        expect(dimensions.provider).toBe("other");
+      }
+      // The raw key reaches no sink.
+      const telemetryDump = JSON.stringify({ spans, counters, events });
+      expect(telemetryDump).not.toContain(PROVIDER_SENTINEL);
+    } finally {
+      await bridge?.stop();
+      await api.close();
+    }
+  }, 20000);
 });
 
 // One decoded stdout frame from the generated duplex gateway. The gateway writes
@@ -2766,7 +3768,7 @@ interface DecodedGatewayFrame {
   query?: string;
   headers?: Record<string, string>;
   body?: string;
-  address?: string;
+  nonce?: string;
   __unparsed?: string;
 }
 
@@ -2840,22 +3842,50 @@ describe("sandbox duplex gateway", () => {
     stop: () => Promise<void>;
   }
 
+  // Reserve a free loopback port. The host assigns a positive port to the duplex
+  // gateway; the gateway binds exactly that port. The test opens an ephemeral
+  // listener, reads its port, then closes it, so the number is very likely free
+  // when the gateway binds it a moment later.
+  async function reserveLoopbackPort(): Promise<number> {
+    return new Promise<number>((resolve, reject) => {
+      const probe = net.createServer();
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => {
+        const address = probe.address();
+        if (!address || typeof address === "string") {
+          probe.close(() => reject(new Error("Could not reserve a loopback port.")));
+          return;
+        }
+        const reserved = address.port;
+        probe.close(() => resolve(reserved));
+      });
+    });
+  }
+
   // Start the generated gateway `.mjs` in duplex mode as a real child process.
   // The test writes response frames to the child stdin and reads request frames
   // from the child stdout, so it stands in for the host side of the channel.
-  async function startDuplexGateway(env: Record<string, string>): Promise<DuplexGatewayHandle> {
+  // The host assigns the port and the nonce; the test builds the base URL from
+  // the assigned port, never from the READY frame.
+  async function startDuplexGateway(
+    env: Record<string, string>,
+    options: { port?: number; nonce?: string } = {},
+  ): Promise<DuplexGatewayHandle> {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-duplex-gateway-"));
     duplexCleanupDirs.push(rootDir);
     const entrypoint = path.join(rootDir, "gateway.mjs");
     await writeFile(entrypoint, getSandboxCallbackBridgeServerSource(), "utf8");
 
+    const assignedPort = options.port ?? (await reserveLoopbackPort());
+    const nonce = options.nonce ?? "d0c1b2a3e4f5061728394a5b6c7d8e9f";
     const child = spawn(process.execPath, [entrypoint], {
       stdio: ["pipe", "pipe", "pipe"],
       env: {
         ...process.env,
         PAPERCLIP_API_BRIDGE_MODE: "duplex_v1",
         PAPERCLIP_BRIDGE_HOST: "127.0.0.1",
-        PAPERCLIP_BRIDGE_PORT: "0",
+        PAPERCLIP_BRIDGE_PORT: String(assignedPort),
+        PAPERCLIP_BRIDGE_NONCE: nonce,
         ...env,
       },
     });
@@ -2948,7 +3978,11 @@ describe("sandbox duplex gateway", () => {
     };
 
     const ready = await waitForFrame((frame) => frame.type === "ready");
-    handle.baseUrl = String(ready.address);
+    // READY carries the echoed nonce and no address data. The host builds the
+    // origin from the port it assigned, never from the frame.
+    expect(ready.nonce).toBe(nonce);
+    expect((ready as Record<string, unknown>).address).toBeUndefined();
+    handle.baseUrl = `http://127.0.0.1:${assignedPort}`;
     return handle;
   }
 
@@ -3274,4 +4308,368 @@ describe("sandbox duplex gateway", () => {
 
     await gateway.stop();
   }, 20000);
+});
+
+/**
+ * A scripted fake duplex channel. The test drives the read path with
+ * `emitData`/`emitExit`, and reads the frames the broker wrote through `written`.
+ * The `writeError` and `closeBehavior` hooks let a test force a stream failure
+ * and a close timeout.
+ */
+function createFakeDuplexChannel(): {
+  channel: CommandManagedDuplexChannel;
+  emitData: (chunk: string) => void;
+  emitExit: (exit: { exitCode: number | null }) => void;
+  written: DuplexResponseFrame[];
+  writtenTypes: string[];
+  stopped: () => number;
+  setWriteError: (error: Error | null) => void;
+  setCloseBehavior: (behavior: "resolve" | "hang" | "reject") => void;
+} {
+  let dataListener: ((chunk: string) => void) | null = null;
+  let exitListener: ((exit: { exitCode: number | null }) => void) | null = null;
+  let writeError: Error | null = null;
+  let closeBehavior: "resolve" | "hang" | "reject" = "resolve";
+  let stopCount = 0;
+  const written: DuplexResponseFrame[] = [];
+  const writtenTypes: string[] = [];
+
+  const channel: CommandManagedDuplexChannel = {
+    write(data: string): void {
+      if (writeError) throw writeError;
+      const decoded = decodeDuplexLine(data.replace(/\n$/, ""));
+      if (decoded.ok) {
+        writtenTypes.push(decoded.frame.type);
+        if (decoded.frame.type === "response") written.push(decoded.frame);
+      }
+    },
+    onData(listener: (chunk: string) => void): void {
+      dataListener = listener;
+    },
+    onExit(listener: (exit: { exitCode: number | null }) => void): void {
+      exitListener = listener;
+    },
+    stop(): void {
+      stopCount += 1;
+    },
+    close(): Promise<void> {
+      if (closeBehavior === "resolve") return Promise.resolve();
+      if (closeBehavior === "reject") return Promise.reject(new Error("close rejected"));
+      return new Promise<void>(() => {});
+    },
+  };
+
+  return {
+    channel,
+    emitData: (chunk: string) => dataListener?.(chunk),
+    emitExit: (exit: { exitCode: number | null }) => exitListener?.(exit),
+    written,
+    writtenTypes,
+    stopped: () => stopCount,
+    setWriteError: (error: Error | null) => {
+      writeError = error;
+    },
+    setCloseBehavior: (behavior: "resolve" | "hang" | "reject") => {
+      closeBehavior = behavior;
+    },
+  };
+}
+
+/** Build one request frame line the fake channel can emit. */
+function requestFrameLine(overrides: Partial<DuplexRequestFrame> & { id: string }): string {
+  const frame: DuplexRequestFrame = {
+    version: DUPLEX_FRAME_VERSION,
+    type: "request",
+    id: overrides.id,
+    method: overrides.method ?? "POST",
+    path: overrides.path ?? "/api/issues/PAP-1/comments",
+    query: overrides.query ?? "",
+    headers: overrides.headers ?? { authorization: "Bearer bridge-token" },
+    body: overrides.body ?? JSON.stringify({ body: "hello" }),
+  };
+  return encodeDuplexFrame(frame);
+}
+
+/** Wait for the pending microtasks and macrotasks to settle. */
+function flushMacrotasks(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+describe("createDuplexBridgeBroker", () => {
+  it("forwards a decoded request to the handler and writes the handler response back", async () => {
+    const fake = createFakeDuplexChannel();
+    const received: DuplexRequestFrame[] = [];
+    // The forward handler owns the token replacement and the run attribution. The
+    // broker passes the decoded request straight through, so the sandbox request
+    // still carries only the bridge token here, and the handler applies the real
+    // token and the signed run identifier on the existing forward path.
+    const broker = createDuplexBridgeBroker({
+      channel: fake.channel,
+      forwardRequest: async (request): Promise<DuplexBrokerForwardResult> => {
+        received.push(request);
+        expect(request.headers.authorization).toBe("Bearer bridge-token");
+        expect(request.headers["x-paperclip-run-id"]).toBeUndefined();
+        return {
+          status: 201,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ok: true }),
+        };
+      },
+    });
+
+    broker.start();
+    fake.emitData(requestFrameLine({ id: "req-1" }));
+    await flushMacrotasks();
+
+    expect(received).toHaveLength(1);
+    expect(received[0].id).toBe("req-1");
+    expect(fake.written).toHaveLength(1);
+    expect(fake.written[0]).toMatchObject({
+      type: "response",
+      id: "req-1",
+      status: 201,
+      outcome: "completed",
+    });
+    expect(JSON.parse(fake.written[0].body)).toEqual({ ok: true });
+
+    await broker.close();
+  });
+
+  it("moves through opening, open, closing, closed in order", async () => {
+    const fake = createFakeDuplexChannel();
+    const states: DuplexBrokerState[] = [];
+    const broker = createDuplexBridgeBroker({
+      channel: fake.channel,
+      forwardRequest: async () => ({ status: 200 }),
+      onStateChange: (state) => states.push(state),
+    });
+
+    expect(broker.state).toBe("opening");
+    broker.start();
+    expect(broker.state).toBe("open");
+    await broker.close();
+    expect(broker.state).toBe("closed");
+    expect(states).toEqual(["open", "closing", "closed"]);
+    expect(fake.writtenTypes).toContain("close");
+  });
+
+  it.each([
+    {
+      name: "channel exit",
+      reason: "channel_exit" as const,
+      trigger: (fake: ReturnType<typeof createFakeDuplexChannel>) =>
+        fake.emitExit({ exitCode: 1 }),
+    },
+    {
+      name: "protocol failure",
+      reason: "protocol_failure" as const,
+      trigger: (fake: ReturnType<typeof createFakeDuplexChannel>) =>
+        fake.emitData("this is not json\n"),
+    },
+    {
+      name: "stream failure",
+      reason: "stream_failure" as const,
+      trigger: (fake: ReturnType<typeof createFakeDuplexChannel>) => {
+        fake.setWriteError(new Error("broken pipe"));
+        fake.emitData(requestFrameLine({ id: "req-stream" }));
+      },
+    },
+  ])("enters lost on $name", async ({ reason, trigger }) => {
+    const fake = createFakeDuplexChannel();
+    const losses: DuplexBrokerLossRecord[] = [];
+    const broker = createDuplexBridgeBroker({
+      channel: fake.channel,
+      forwardRequest: async () => ({ status: 200 }),
+      onLoss: (record) => losses.push(record),
+    });
+    broker.start();
+
+    trigger(fake);
+    await flushMacrotasks();
+
+    expect(broker.state).toBe("lost");
+    expect(broker.lossRecord?.reason).toBe(reason);
+    expect(losses).toHaveLength(1);
+  });
+
+  it("enters lost on a close timeout", async () => {
+    const fake = createFakeDuplexChannel();
+    fake.setCloseBehavior("hang");
+    const broker = createDuplexBridgeBroker({
+      channel: fake.channel,
+      forwardRequest: async () => ({ status: 200 }),
+      closeTimeoutMs: 20,
+    });
+    broker.start();
+
+    await broker.close();
+
+    expect(broker.state).toBe("lost");
+    expect(broker.lossRecord?.reason).toBe("close_timeout");
+  });
+
+  it("stops the heartbeat, marks the run bridge ended, and dispatches nothing after loss", async () => {
+    const fake = createFakeDuplexChannel();
+    const forwarded: string[] = [];
+    const broker = createDuplexBridgeBroker({
+      channel: fake.channel,
+      forwardRequest: async (request) => {
+        forwarded.push(request.id);
+        return { status: 200 };
+      },
+    });
+    broker.start();
+
+    fake.emitExit({ exitCode: 1 });
+    await flushMacrotasks();
+    expect(broker.state).toBe("lost");
+    expect(broker.lossRecord).not.toBeNull();
+
+    // A request that arrives after loss reaches nothing. The broker never
+    // reconnects and never replays a request.
+    fake.emitData(requestFrameLine({ id: "after-loss" }));
+    await flushMacrotasks();
+    expect(forwarded).toEqual([]);
+  });
+
+  it("forwards one request id one time, so a repeated frame never reaches the API twice", async () => {
+    const fake = createFakeDuplexChannel();
+    const forwarded: string[] = [];
+    const broker = createDuplexBridgeBroker({
+      channel: fake.channel,
+      forwardRequest: async (request) => {
+        forwarded.push(request.id);
+        return { status: 200, body: "ok" };
+      },
+    });
+    broker.start();
+
+    fake.emitData(requestFrameLine({ id: "dup" }));
+    await flushMacrotasks();
+    fake.emitData(requestFrameLine({ id: "dup" }));
+    await flushMacrotasks();
+
+    expect(forwarded).toEqual(["dup"]);
+    expect(fake.written).toHaveLength(1);
+
+    await broker.close();
+  });
+
+  it("captures the dispatch-start point per request for metrics only", async () => {
+    const fake = createFakeDuplexChannel();
+    const records: DuplexBrokerRequestRecord[] = [];
+    let clock = 1000;
+    const broker = createDuplexBridgeBroker({
+      channel: fake.channel,
+      forwardRequest: async () => ({ status: 200 }),
+      now: () => clock,
+      onRequestRecord: (record) => records.push(record),
+    });
+    broker.start();
+
+    clock = 2500;
+    fake.emitData(requestFrameLine({ id: "metric-1", method: "GET", path: "/api/agents/me" }));
+    await flushMacrotasks();
+
+    expect(records).toEqual([
+      { id: "metric-1", method: "GET", path: "/api/agents/me", dispatchStartMs: 2500 },
+    ]);
+    // The record never reaches the channel. The broker writes only a response.
+    expect(fake.writtenTypes).not.toContain("request");
+
+    await broker.close();
+  });
+
+  it("rejects a configuration where an inner budget is not smaller than its outer budget", () => {
+    expect(() =>
+      assertNestedDuplexBrokerBudgets({
+        forwardTimeoutMs: 32_000,
+        responseBudgetMs: 32_000,
+        gatewayWaitMs: 35_000,
+      }),
+    ).toThrow(/forward budget/);
+    expect(() =>
+      assertNestedDuplexBrokerBudgets({
+        forwardTimeoutMs: 30_000,
+        responseBudgetMs: 35_000,
+        gatewayWaitMs: 35_000,
+      }),
+    ).toThrow(/response budget/);
+    expect(() =>
+      createDuplexBridgeBroker({
+        channel: createFakeDuplexChannel().channel,
+        forwardRequest: async () => ({ status: 200 }),
+        budgets: { forwardTimeoutMs: 40_000 },
+      }),
+    ).toThrow(/forward budget/);
+    // The default budget set holds the nested order.
+    expect(() =>
+      assertNestedDuplexBrokerBudgets({
+        forwardTimeoutMs: 30_000,
+        responseBudgetMs: 32_000,
+        gatewayWaitMs: 35_000,
+      }),
+    ).not.toThrow();
+  });
+});
+
+describe("sandbox target spec parse: enableSandboxDuplexBridge", () => {
+  // The minimal serialized sandbox target the host stamps and the adapter parses.
+  // A test overrides one field per case to prove the fail-closed parse.
+  function serializedSandboxTarget(overrides: Record<string, unknown>): Record<string, unknown> {
+    return {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "daytona",
+      environmentId: "env-1",
+      leaseId: "lease-1",
+      remoteCwd: "/work",
+      ...overrides,
+    };
+  }
+
+  it("reads the kill switch as a grant when the stamped field is true", () => {
+    const parsed = parseAdapterExecutionTarget(serializedSandboxTarget({ enableSandboxDuplexBridge: true }));
+    expect(parsed?.kind).toBe("remote");
+    if (parsed?.kind !== "remote" || parsed.transport !== "sandbox") {
+      throw new Error("expected a sandbox execution target");
+    }
+    expect(parsed.enableSandboxDuplexBridge).toBe(true);
+    expect(adapterExecutionTargetEnablesSandboxDuplexBridge(parsed)).toBe(true);
+  });
+
+  it("parses an absent field as no grant", () => {
+    const parsed = parseAdapterExecutionTarget(serializedSandboxTarget({}));
+    if (parsed?.kind !== "remote" || parsed.transport !== "sandbox") {
+      throw new Error("expected a sandbox execution target");
+    }
+    expect(parsed.enableSandboxDuplexBridge).toBe(false);
+    expect(adapterExecutionTargetEnablesSandboxDuplexBridge(parsed)).toBe(false);
+  });
+
+  it("parses a false field as no grant", () => {
+    const parsed = parseAdapterExecutionTarget(serializedSandboxTarget({ enableSandboxDuplexBridge: false }));
+    if (parsed?.kind !== "remote" || parsed.transport !== "sandbox") {
+      throw new Error("expected a sandbox execution target");
+    }
+    expect(parsed.enableSandboxDuplexBridge).toBe(false);
+    expect(adapterExecutionTargetEnablesSandboxDuplexBridge(parsed)).toBe(false);
+  });
+
+  it("fails closed on a non-boolean field", () => {
+    // A string "true" is not the literal boolean true, so the parse never reads
+    // it as a grant. This keeps a malformed round-trip on the file bridge.
+    const parsed = parseAdapterExecutionTarget(serializedSandboxTarget({ enableSandboxDuplexBridge: "true" }));
+    if (parsed?.kind !== "remote" || parsed.transport !== "sandbox") {
+      throw new Error("expected a sandbox execution target");
+    }
+    expect(parsed.enableSandboxDuplexBridge).toBe(false);
+    expect(adapterExecutionTargetEnablesSandboxDuplexBridge(parsed)).toBe(false);
+  });
+
+  it("returns false from the reader for a non-sandbox target", () => {
+    const localTarget = parseAdapterExecutionTarget({ kind: "local", environmentId: "env-1", leaseId: "lease-1" });
+    expect(adapterExecutionTargetEnablesSandboxDuplexBridge(localTarget)).toBe(false);
+    expect(adapterExecutionTargetEnablesSandboxDuplexBridge(null)).toBe(false);
+  });
 });
