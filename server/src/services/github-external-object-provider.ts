@@ -188,7 +188,12 @@ function notFoundSnapshot(identity: GitHubObjectIdentity, etag: string | null): 
   };
 }
 
-function pullRequestSnapshot(identity: GitHubObjectIdentity, body: Record<string, unknown>, etag: string | null): ExternalObjectResolverSnapshot {
+function pullRequestSnapshot(
+  identity: GitHubObjectIdentity,
+  body: Record<string, unknown>,
+  etag: string | null,
+  checksState: ChecksState | null,
+): ExternalObjectResolverSnapshot {
   const title = asString(body.title);
   const state = asString(body.state) ?? "unknown";
   const draft = asBoolean(body.draft) ?? false;
@@ -256,6 +261,7 @@ function pullRequestSnapshot(identity: GitHubObjectIdentity, body: Record<string
       ...(headSha ? { headSha } : {}),
       ...(baseRef ? { baseRef } : {}),
       ...(reviewDecision ? { reviewDecision } : {}),
+      ...(checksState ? { checksState } : {}),
     },
   };
 }
@@ -305,6 +311,152 @@ async function safeJson(response: Response) {
   } catch {
     return null;
   }
+}
+
+type ChecksState = "success" | "failure" | "pending";
+
+// Allow-list, not a block-list: GitHub's check-run `conclusion` values keep
+// growing (stale, skipped, neutral, ...), and a gate that only recognizes a
+// fixed set of *failing* conclusions silently treats any conclusion it
+// doesn't recognize as green. Only these conclusions count as confirmed-not-
+// blocking; anything else on a completed run (including an unrecognized
+// future value) is treated as failure.
+const PASSING_CHECK_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
+
+function checksStateFromCheckRuns(checkRuns: Array<Record<string, unknown>>): ChecksState | null {
+  if (checkRuns.length === 0) return null;
+  let sawIncomplete = false;
+  let sawFailure = false;
+  for (const run of checkRuns) {
+    const status = asString(run.status);
+    if (status !== "completed") {
+      sawIncomplete = true;
+      continue;
+    }
+    const conclusion = asString(run.conclusion);
+    if (!conclusion || !PASSING_CHECK_CONCLUSIONS.has(conclusion)) sawFailure = true;
+  }
+  if (sawFailure) return "failure";
+  if (sawIncomplete) return "pending";
+  return "success";
+}
+
+function checksStateFromCombinedStatus(body: Record<string, unknown> | null): ChecksState | null {
+  if (!body) return null;
+  // GitHub's combined-status endpoint reports `state: "pending"` even when no
+  // legacy commit status has ever been posted for this commit (empty
+  // `statuses`). That is "no signal", not a real pending check — only trust
+  // `state` once at least one status exists.
+  const statuses = Array.isArray(body.statuses) ? body.statuses : [];
+  if (statuses.length === 0) return null;
+  const state = asString(body.state);
+  if (state === "success" || state === "failure" || state === "pending") return state;
+  // The combined-status endpoint also documents an "error" state distinct
+  // from "failure" (e.g. a status reporter itself errored). Treat it the same
+  // as "failure": it is not a confirmed-green signal.
+  if (state === "error") return "failure";
+  return null;
+}
+
+const CHECKS_STATE_SEVERITY: Record<ChecksState, number> = { success: 0, pending: 1, failure: 2 };
+
+function worstChecksState(states: Array<ChecksState | null>): ChecksState | null {
+  let worst: ChecksState | null = null;
+  for (const state of states) {
+    if (!state) continue;
+    if (!worst || CHECKS_STATE_SEVERITY[state] > CHECKS_STATE_SEVERITY[worst]) worst = state;
+  }
+  return worst;
+}
+
+async function fetchChecksState(input: {
+  fetchImpl: FetchLike;
+  headers: Record<string, string>;
+  host: string;
+  owner: string;
+  repo: string;
+  headSha: string | null;
+}): Promise<ChecksState | null> {
+  const { fetchImpl, headers, host, owner, repo, headSha } = input;
+  if (!headSha) return null;
+  const base = `${gitHubApiBase(host)}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+
+  let checkRunsState: ChecksState | null = null;
+  let checkRunsFetchFailed = false;
+  try {
+    // GitHub paginates check-runs (default page size 30). Request the
+    // maximum page size so a repo with a realistic number of checks is
+    // covered by one request, and detect when `total_count` says there is
+    // more data than this single page returned.
+    const checkRunsResponse = await fetchImpl(
+      `${base}/commits/${encodeURIComponent(headSha)}/check-runs?per_page=100`,
+      { headers },
+    );
+    if (checkRunsResponse.ok) {
+      const body = await safeJson(checkRunsResponse);
+      if (body === null) {
+        // 2xx but an unreadable/non-JSON body: we cannot tell whether there
+        // were check-runs or not. Do not treat this the same as a
+        // confirmed-empty check-runs list.
+        checkRunsFetchFailed = true;
+      } else {
+        const checkRuns = Array.isArray(body.check_runs) ? (body.check_runs as Array<Record<string, unknown>>) : [];
+        const totalCount = typeof body.total_count === "number" ? body.total_count : checkRuns.length;
+        const fromVisiblePage = checksStateFromCheckRuns(checkRuns);
+        if (fromVisiblePage === "success" && totalCount > checkRuns.length) {
+          // The visible page looks all-green, but `total_count` says there
+          // are more check-runs we did not fetch. A failing/pending run on
+          // a later page would otherwise be invisible to this gate -- treat
+          // an incomplete "success" read as unknown rather than confirmed.
+          checkRunsFetchFailed = true;
+        } else {
+          checkRunsState = fromVisiblePage;
+        }
+      }
+    } else {
+      checkRunsFetchFailed = true;
+    }
+  } catch {
+    checkRunsFetchFailed = true;
+  }
+
+  let statusState: ChecksState | null = null;
+  let statusFetchFailed = false;
+  try {
+    const statusResponse = await fetchImpl(`${base}/commits/${encodeURIComponent(headSha)}/status`, { headers });
+    if (statusResponse.ok) {
+      const body = await safeJson(statusResponse);
+      if (body === null) {
+        statusFetchFailed = true;
+      } else {
+        statusState = checksStateFromCombinedStatus(body);
+      }
+    } else {
+      statusFetchFailed = true;
+    }
+  } catch {
+    statusFetchFailed = true;
+  }
+
+  // Combine both signals rather than trusting check-runs alone: a commit can
+  // have all-green GitHub Checks and a failing/pending legacy commit status
+  // (posted by a non-Checks-API CI integration) at the same time. The worse
+  // of the two known signals wins, and an explicit "failure" from either
+  // source is trusted even if the other lookup could not be completed.
+  const combined = worstChecksState([checkRunsState, statusState]);
+  if (combined === "failure") return "failure";
+
+  // One of the two lookups did not actually complete (network error, non-2xx,
+  // unreadable body). We only have a partial picture of this commit's CI
+  // state, so we must not report "pending" or "success" as if we had
+  // confirmed both signals -- report unknown and let the caller fail closed.
+  if (checkRunsFetchFailed || statusFetchFailed) return null;
+
+  if (combined) return combined;
+
+  // Both endpoints were reached successfully and reported nothing: there is
+  // genuinely no CI configured for this commit, so there is nothing to gate on.
+  return "success";
 }
 
 async function defaultTokenProvider(db: Db, companyId: string, secretNames: readonly string[]) {
@@ -430,11 +582,23 @@ export function createGitHubExternalObjectProvider(
           };
         }
 
+        if (objectType !== "pull_request") {
+          return { ok: true, snapshot: issueSnapshot(identity, body, etag) };
+        }
+
+        const headSha = asNestedString(body, "head", "sha");
+        const checksState = await fetchChecksState({
+          fetchImpl,
+          headers,
+          host: identity.host,
+          owner: identity.owner,
+          repo: identity.repo,
+          headSha,
+        });
+
         return {
           ok: true,
-          snapshot: objectType === "pull_request"
-            ? pullRequestSnapshot(identity, body, etag)
-            : issueSnapshot(identity, body, etag),
+          snapshot: pullRequestSnapshot(identity, body, etag, checksState),
         };
       },
     };
